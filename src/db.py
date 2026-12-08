@@ -1,22 +1,33 @@
+
 import pandas as pd
-from sqlalchemy import URL, create_engine, text
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL
 from .config import DB_CONFIG
 
 
 def get_engine():
-    url = URL.create(
-        "postgresql+psycopg2",
+    """Membuat koneksi PostgreSQL lokal atau Neon."""
+    host = DB_CONFIG["host"]
+
+    connection_url = URL.create(
+        drivername="postgresql+psycopg2",
         username=DB_CONFIG["user"],
         password=DB_CONFIG["password"],
-        host=DB_CONFIG["host"],
-        port=DB_CONFIG["port"],
+        host=host,
+        port=int(DB_CONFIG["port"]),
         database=DB_CONFIG["dbname"],
     )
-    is_local = DB_CONFIG["host"] in {"localhost", "127.0.0.1", "::1"}
-    sslmode = DB_CONFIG.get("sslmode") or (None if is_local else "require")
+
+    # Neon membutuhkan SSL, sedangkan PostgreSQL lokal
+    # menggunakan konfigurasi SSL sesuai server lokal.
+    connect_args = {}
+    if host not in ("localhost", "127.0.0.1", "::1"):
+        connect_args["sslmode"] = "require"
+
     return create_engine(
-        url,
-        connect_args={"sslmode": sslmode} if sslmode else {},
+        connection_url,
+        connect_args=connect_args,
+        pool_pre_ping=True,
     )
 
 
@@ -60,8 +71,7 @@ def init_schema():
                 is_suspect_scale BOOLEAN DEFAULT FALSE,
                 is_missing_year BOOLEAN DEFAULT FALSE,
                 is_stale BOOLEAN DEFAULT FALSE,
-                updated_at TIMESTAMP DEFAULT NOW(),
-                UNIQUE (kabupaten_id, tahun, jenis_budidaya, metrik, kegiatan, komoditas)
+                updated_at TIMESTAMP DEFAULT NOW()
             );
         """))
 
@@ -116,105 +126,147 @@ def init_schema():
             );
         """))
 
-    print('✓ Schema initialized.')
+    print("✓ Schema initialized.")
 
 
 def upsert_kabupaten(df: pd.DataFrame):
     engine = get_engine()
-    uniq = df['kabupaten'].dropna().unique()
+    uniq = df["kabupaten"].dropna().unique()
+
     with engine.begin() as conn:
         for nama in uniq:
             conn.execute(text("""
-                INSERT INTO dim_kabupaten (nama_kabupaten) VALUES (:nama)
+                INSERT INTO dim_kabupaten (nama_kabupaten)
+                VALUES (:nama)
                 ON CONFLICT (nama_kabupaten) DO NOTHING;
-            """), {'nama': nama})
-    print(f'✓ dim_kabupaten: {len(uniq)} kabupaten di-cek.')
+            """), {"nama": nama})
+
+    print(f"✓ dim_kabupaten: {len(uniq)} kabupaten di-cek.")
 
 
 def get_kabupaten_map() -> pd.DataFrame:
     engine = get_engine()
     with engine.connect() as conn:
-        return pd.read_sql("SELECT kabupaten_id, nama_kabupaten FROM dim_kabupaten", conn)
+        return pd.read_sql(
+            "SELECT kabupaten_id, nama_kabupaten FROM dim_kabupaten",
+            conn,
+        )
 
 
-def upsert_raw(df: pd.DataFrame, batch_name: str = 'manual_upload'):
+def upsert_raw(df: pd.DataFrame, batch_name: str = "manual_upload"):
     engine = get_engine()
     df = df.copy()
-    df['upload_batch'] = batch_name
-    cols = ['upload_batch', 'kabupaten', 'tahun', 'jenis_budidaya', 'metrik', 'nilai', 'satuan', 'sumber']
+    df["upload_batch"] = batch_name
+
+    cols = [
+        "upload_batch", "kabupaten", "tahun", "jenis_budidaya",
+        "metrik", "nilai", "satuan", "sumber",
+    ]
     df = df[[c for c in cols if c in df.columns]]
-    df.to_sql('raw_budidaya', engine, if_exists='append', index=False)
-    print(f'✓ raw_budidaya: {len(df)} baris di-append (batch={batch_name}).')
+    df.to_sql("raw_budidaya", engine, if_exists="append", index=False)
+
+    print(
+        f"✓ raw_budidaya: {len(df)} baris di-append "
+        f"(batch={batch_name})."
+    )
 
 
 def upsert_fact(df: pd.DataFrame) -> int:
+    """Mengganti seluruh isi fact_budidaya dalam satu transaksi."""
     engine = get_engine()
+
     upsert_kabupaten(df)
     kab_map = get_kabupaten_map()
-    df = df.merge(kab_map, left_on='kabupaten', right_on='nama_kabupaten', how='left')
 
-    n_insert, n_update = 0, 0
+    d = df.merge(
+        kab_map,
+        left_on="kabupaten",
+        right_on="nama_kabupaten",
+        how="left",
+    )
+    d = d.dropna(subset=["kabupaten_id", "tahun", "metrik"])
+    d["kabupaten_id"] = d["kabupaten_id"].astype(int)
+    d["tahun"] = d["tahun"].astype(int)
+
+    for c in ("is_suspect_scale", "is_missing_year", "is_stale"):
+        d[c] = d[c].fillna(False).astype(bool) if c in d else False
+
+    cols = [
+        "kabupaten_id", "tahun", "jenis_budidaya", "metrik",
+        "nilai", "satuan", "sumber", "kegiatan", "komoditas",
+        "is_suspect_scale", "is_missing_year", "is_stale",
+    ]
+
+    for c in cols:
+        if c not in d:
+            d[c] = None
+
+    d = d[cols].copy()
+    d["updated_at"] = pd.Timestamp.now()
+
     with engine.begin() as conn:
-        for _, row in df.iterrows():
-            if pd.isna(row['kabupaten_id']):
-                continue
-            res = conn.execute(text("""
-                INSERT INTO fact_budidaya
-                    (kabupaten_id, tahun, jenis_budidaya, metrik, nilai, satuan,
-                     sumber, kegiatan, komoditas, is_suspect_scale, is_missing_year, is_stale)
-                VALUES
-                    (:kab_id, :tahun, :jenis, :metrik, :nilai, :satuan,
-                     :sumber, :kegiatan, :komoditas, :suspect, :missing, :stale)
-                ON CONFLICT (kabupaten_id, tahun, jenis_budidaya, metrik, kegiatan, komoditas)
-                DO UPDATE SET
-                    nilai = EXCLUDED.nilai, satuan = EXCLUDED.satuan,
-                    sumber = EXCLUDED.sumber,
-                    is_suspect_scale = EXCLUDED.is_suspect_scale,
-                    is_missing_year = EXCLUDED.is_missing_year,
-                    is_stale = EXCLUDED.is_stale,
-                    updated_at = NOW()
-                RETURNING (xmax = 0) AS inserted;
-            """), {
-                'kab_id': int(row['kabupaten_id']),
-                'tahun': int(row['tahun']),
-                'jenis': row.get('jenis_budidaya'),
-                'metrik': row['metrik'],
-                'nilai': None if pd.isna(row['nilai']) else float(row['nilai']),
-                'satuan': row.get('satuan'),
-                'sumber': row.get('sumber'),
-                'kegiatan': row.get('kegiatan'),
-                'komoditas': row.get('komoditas'),
-                'suspect': bool(row.get('is_suspect_scale', False)),
-                'missing': bool(row.get('is_missing_year', False)),
-                'stale': bool(row.get('is_stale', False)),
-            })
-            if res.fetchone()[0]:
-                n_insert += 1
-            else:
-                n_update += 1
-    print(f'✓ fact_budidaya: {n_insert} inserted, {n_update} updated.')
-    return n_insert + n_update
+        if engine.dialect.name == "postgresql":
+            conn.execute(text("""
+                DO $$ DECLARE r record; BEGIN
+                  FOR r IN
+                    SELECT conname
+                    FROM pg_constraint
+                    WHERE conrelid = 'fact_budidaya'::regclass
+                      AND contype = 'u'
+                  LOOP
+                    EXECUTE format(
+                        'ALTER TABLE fact_budidaya DROP CONSTRAINT %I',
+                        r.conname
+                    );
+                  END LOOP;
+                END $$;
+            """))
+
+        conn.execute(text("DELETE FROM fact_budidaya"))
+        d.to_sql(
+            "fact_budidaya",
+            conn,
+            if_exists="append",
+            index=False,
+            chunksize=2000,
+        )
+
+    print(
+        f"✓ fact_budidaya: diganti dengan {len(d)} baris "
+        "(tanpa duplikasi)."
+    )
+    return len(d)
 
 
 def upsert_features(df: pd.DataFrame) -> int:
     engine = get_engine()
     upsert_kabupaten(df)
+
     kab_map = get_kabupaten_map()
-    df = df.merge(kab_map, left_on='kabupaten', right_on='nama_kabupaten', how='left')
+    df = df.merge(
+        kab_map,
+        left_on="kabupaten",
+        right_on="nama_kabupaten",
+        how="left",
+    )
 
     n_insert, n_update = 0, 0
+
     with engine.begin() as conn:
         for _, row in df.iterrows():
-            if pd.isna(row['kabupaten_id']):
+            if pd.isna(row["kabupaten_id"]):
                 continue
+
             res = conn.execute(text("""
                 INSERT INTO features_model
-                    (kabupaten_id, tahun, produksi_ton, nilai_rp_juta, rtp, pembudidaya,
-                     luas_lahan_ha, total_pembesaran, share_rumput_laut, share_udang,
-                     share_bandeng, share_lele, share_nila, share_gurami, share_patin)
+                    (kabupaten_id, tahun, produksi_ton, nilai_rp_juta,
+                     rtp, pembudidaya, luas_lahan_ha, total_pembesaran,
+                     share_rumput_laut, share_udang, share_bandeng,
+                     share_lele, share_nila, share_gurami, share_patin)
                 VALUES
-                    (:kab_id, :tahun, :prod, :nilai, :rtp, :pemb, :luas, :tot,
-                     :s_rl, :s_ud, :s_bd, :s_ll, :s_nl, :s_gr, :s_pt)
+                    (:kab_id, :tahun, :prod, :nilai, :rtp, :pemb,
+                     :luas, :tot, :s_rl, :s_ud, :s_bd, :s_ll,
+                     :s_nl, :s_gr, :s_pt)
                 ON CONFLICT (kabupaten_id, tahun)
                 DO UPDATE SET
                     produksi_ton = EXCLUDED.produksi_ton,
@@ -233,45 +285,59 @@ def upsert_features(df: pd.DataFrame) -> int:
                     updated_at = NOW()
                 RETURNING (xmax = 0) AS inserted;
             """), {
-                'kab_id': int(row['kabupaten_id']),
-                'tahun': int(row['tahun']),
-                'prod': row.get('produksi_ton'),
-                'nilai': row.get('nilai_rp_juta'),
-                'rtp': row.get('rtp'),
-                'pemb': row.get('pembudidaya'),
-                'luas': row.get('luas_lahan_ha'),
-                'tot': row.get('total_pembesaran'),
-                's_rl': row.get('share_rumput_laut'),
-                's_ud': row.get('share_udang'),
-                's_bd': row.get('share_bandeng'),
-                's_ll': row.get('share_lele'),
-                's_nl': row.get('share_nila'),
-                's_gr': row.get('share_gurami'),
-                's_pt': row.get('share_patin'),
+                "kab_id": int(row["kabupaten_id"]),
+                "tahun": int(row["tahun"]),
+                "prod": row.get("produksi_ton"),
+                "nilai": row.get("nilai_rp_juta"),
+                "rtp": row.get("rtp"),
+                "pemb": row.get("pembudidaya"),
+                "luas": row.get("luas_lahan_ha"),
+                "tot": row.get("total_pembesaran"),
+                "s_rl": row.get("share_rumput_laut"),
+                "s_ud": row.get("share_udang"),
+                "s_bd": row.get("share_bandeng"),
+                "s_ll": row.get("share_lele"),
+                "s_nl": row.get("share_nila"),
+                "s_gr": row.get("share_gurami"),
+                "s_pt": row.get("share_patin"),
             })
+
             if res.fetchone()[0]:
                 n_insert += 1
             else:
                 n_update += 1
-    print(f'✓ features_model: {n_insert} inserted, {n_update} updated.')
+
+    print(
+        f"✓ features_model: {n_insert} inserted, "
+        f"{n_update} updated."
+    )
     return n_insert + n_update
 
 
 def upsert_cluster(df: pd.DataFrame) -> int:
     engine = get_engine()
     upsert_kabupaten(df)
+
     kab_map = get_kabupaten_map()
-    df = df.merge(kab_map, left_on='kabupaten', right_on='nama_kabupaten', how='left')
+    df = df.merge(
+        kab_map,
+        left_on="kabupaten",
+        right_on="nama_kabupaten",
+        how="left",
+    )
 
     n_insert, n_update = 0, 0
+
     with engine.begin() as conn:
         for _, row in df.iterrows():
-            if pd.isna(row['kabupaten_id']):
+            if pd.isna(row["kabupaten_id"]):
                 continue
+
             res = conn.execute(text("""
                 INSERT INTO cluster_assignments
                     (kabupaten_id, tahun, klaster, label_klaster,
-                     produksi_ton, rtp, pembudidaya, luas_lahan_ha, total_pembesaran)
+                     produksi_ton, rtp, pembudidaya, luas_lahan_ha,
+                     total_pembesaran)
                 VALUES
                     (:kab_id, :tahun, :klaster, :label,
                      :prod, :rtp, :pemb, :luas, :tot)
@@ -287,62 +353,95 @@ def upsert_cluster(df: pd.DataFrame) -> int:
                     updated_at = NOW()
                 RETURNING (xmax = 0) AS inserted;
             """), {
-                'kab_id': int(row['kabupaten_id']),
-                'tahun': int(row['tahun']),
-                'klaster': int(row['klaster']),
-                'label': row.get('label_klaster'),
-                'prod': row.get('produksi_ton'),
-                'rtp': row.get('rtp'),
-                'pemb': row.get('pembudidaya'),
-                'luas': row.get('luas_lahan_ha'),
-                'tot': row.get('total_pembesaran'),
+                "kab_id": int(row["kabupaten_id"]),
+                "tahun": int(row["tahun"]),
+                "klaster": int(row["klaster"]),
+                "label": row.get("label_klaster"),
+                "prod": row.get("produksi_ton"),
+                "rtp": row.get("rtp"),
+                "pemb": row.get("pembudidaya"),
+                "luas": row.get("luas_lahan_ha"),
+                "tot": row.get("total_pembesaran"),
             })
+
             if res.fetchone()[0]:
                 n_insert += 1
             else:
                 n_update += 1
-    print(f'✓ cluster_assignments: {n_insert} inserted, {n_update} updated.')
+
+    print(
+        f"✓ cluster_assignments: {n_insert} inserted, "
+        f"{n_update} updated."
+    )
     return n_insert + n_update
 
 
-def save_model_version(data_hash: str, model_name: str, cv_r2: float, notes: str = ''):
+def save_model_version(
+    data_hash: str,
+    model_name: str,
+    cv_r2: float,
+    notes: str = "",
+):
     engine = get_engine()
+
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO model_versions (data_hash, model_name, cv_r2, notes)
+            INSERT INTO model_versions
+                (data_hash, model_name, cv_r2, notes)
             VALUES (:hash, :model, :r2, :notes);
-        """), {'hash': data_hash, 'model': model_name, 'r2': cv_r2, 'notes': notes})
-    print(f'✓ model_versions: {model_name} (R²={cv_r2:.4f}) dicatat.')
+        """), {
+            "hash": data_hash,
+            "model": model_name,
+            "r2": cv_r2,
+            "notes": notes,
+        })
+
+    print(
+        f"✓ model_versions: {model_name} "
+        f"(R²={cv_r2:.4f}) dicatat."
+    )
+
 
 # QUERY DASHBOARD
+
 def query_fact(tahun: int = None) -> pd.DataFrame:
     engine = get_engine()
+
     q = """
-        SELECT f.tahun, k.nama_kabupaten AS kabupaten, f.jenis_budidaya,
-               f.metrik, f.nilai, f.satuan, f.sumber, f.kegiatan, f.komoditas
+        SELECT f.tahun, k.nama_kabupaten AS kabupaten,
+               f.jenis_budidaya, f.metrik, f.nilai, f.satuan,
+               f.sumber, f.kegiatan, f.komoditas
         FROM fact_budidaya f
-        JOIN dim_kabupaten k ON f.kabupaten_id = k.kabupaten_id
+        JOIN dim_kabupaten k
+          ON f.kabupaten_id = k.kabupaten_id
     """
+
     params = {}
     if tahun:
         q += " WHERE f.tahun = :tahun"
-        params['tahun'] = int(tahun)
+        params["tahun"] = int(tahun)
+
     with engine.connect() as conn:
         return pd.read_sql(text(q), conn, params=params)
 
 
 def query_cluster(tahun: int = None) -> pd.DataFrame:
     engine = get_engine()
+
     q = """
-        SELECT c.tahun, k.nama_kabupaten AS kabupaten, c.klaster, c.label_klaster,
-               c.produksi_ton, c.rtp, c.pembudidaya, c.luas_lahan_ha, c.total_pembesaran
+        SELECT c.tahun, k.nama_kabupaten AS kabupaten,
+               c.klaster, c.label_klaster, c.produksi_ton,
+               c.rtp, c.pembudidaya, c.luas_lahan_ha,
+               c.total_pembesaran
         FROM cluster_assignments c
-        JOIN dim_kabupaten k ON c.kabupaten_id = k.kabupaten_id
+        JOIN dim_kabupaten k
+          ON c.kabupaten_id = k.kabupaten_id
     """
+
     params = {}
     if tahun:
         q += " WHERE c.tahun = :tahun"
-        params['tahun'] = int(tahun)
+        params["tahun"] = int(tahun)
 
     with engine.connect() as conn:
         return pd.read_sql(text(q), conn, params=params)
@@ -350,17 +449,23 @@ def query_cluster(tahun: int = None) -> pd.DataFrame:
 
 def query_features(tahun: int = None) -> pd.DataFrame:
     engine = get_engine()
+
     q = """
-        SELECT f.tahun, k.nama_kabupaten AS kabupaten, f.produksi_ton, f.nilai_rp_juta,
-               f.rtp, f.pembudidaya, f.luas_lahan_ha, f.total_pembesaran,
-               f.share_rumput_laut, f.share_udang, f.share_bandeng,
-               f.share_lele, f.share_nila, f.share_gurami, f.share_patin
+        SELECT f.tahun, k.nama_kabupaten AS kabupaten,
+               f.produksi_ton, f.nilai_rp_juta, f.rtp,
+               f.pembudidaya, f.luas_lahan_ha,
+               f.total_pembesaran, f.share_rumput_laut,
+               f.share_udang, f.share_bandeng, f.share_lele,
+               f.share_nila, f.share_gurami, f.share_patin
         FROM features_model f
-        JOIN dim_kabupaten k ON f.kabupaten_id = k.kabupaten_id
+        JOIN dim_kabupaten k
+          ON f.kabupaten_id = k.kabupaten_id
     """
+
     params = {}
     if tahun:
         q += " WHERE f.tahun = :tahun"
-        params['tahun'] = int(tahun)
+        params["tahun"] = int(tahun)
+
     with engine.connect() as conn:
         return pd.read_sql(text(q), conn, params=params)
