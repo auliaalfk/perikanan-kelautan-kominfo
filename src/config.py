@@ -1,5 +1,6 @@
 
 from pathlib import Path
+import streamlit as st
 
 ROOT = Path(__file__).resolve().parent.parent
 RAW_DIR = ROOT / "data" / "raw"
@@ -77,27 +78,22 @@ CONFIG = {
     "suspect_scale_rtp": 50_000,
 }
 
-# Konfigurasi database lokal (default)
-DB_CONFIG = {
-    "host": "localhost",
-    "port": 5432,
-    "dbname": "perikanan_jatim",
-    "user": "postgres",
-    "password": "aulia",
-}
-
-# Gunakan Streamlit Secrets jika dijalankan di Streamlit Cloud
+# Konfigurasi database
+# Database lokal maupun Neon diatur melalui Streamlit Secrets.
 try:
-    import streamlit as st
+    db_secrets = st.secrets["db"]
 
-    if "db" in st.secrets:
-        DB_CONFIG = {
-            "host": st.secrets["db"]["host"],
-            "port": int(st.secrets["db"]["port"]),
-            "dbname": st.secrets["db"]["dbname"],
-            "user": st.secrets["db"]["user"],
-            "password": st.secrets["db"]["password"],
-        }
+    DB_CONFIG = {
+        "host": str(db_secrets["host"]),
+        "port": int(db_secrets["port"]),
+        "dbname": str(db_secrets["dbname"]),
+        "user": str(db_secrets["user"]),
+        "password": str(db_secrets["password"]),
+    }
 
-except Exception:
-    pass
+except Exception as e:
+    raise RuntimeError(
+        "Konfigurasi database gagal dibaca. "
+        "Pastikan bagian [db] sudah tersedia dan lengkap "
+        "di Streamlit Secrets."
+    ) from e
