@@ -823,6 +823,21 @@ def load_db():
 
 
 def read_report(fname):
+    """Baca laporan regresi dari Neon terlebih dahulu, lalu CSV lokal sebagai fallback."""
+    report_name = Path(fname).stem
+
+    # Laporan evaluasi dan rumus regresi disimpan di tabel regression_reports pada Neon.
+    if report_name in {"regression_eval", "regression_formula"}:
+        try:
+            from src.db import get_regression_report
+            report = get_regression_report(report_name)
+            if report is not None and not report.empty:
+                return report
+        except Exception as e:
+            # Tetap coba CSV lokal jika tabel/koneksi laporan Neon belum tersedia.
+            print(f"Laporan {report_name} dari Neon belum dapat dibaca: {type(e).__name__}: {e}")
+
+    # Fallback untuk laporan lama/laporan lain yang masih berbentuk CSV lokal.
     try:
         from src.config import REPORT_DIR
         p = Path(REPORT_DIR) / fname
