@@ -822,22 +822,22 @@ def load_db():
     return out, notes
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def load_reports():
+    from src.db import query_reports
+    return query_reports()
+
+
 def read_report(fname):
-    """Baca laporan regresi dari Neon terlebih dahulu, lalu CSV lokal sebagai fallback."""
-    report_name = Path(fname).stem
-
-    # Laporan evaluasi dan rumus regresi disimpan di tabel regression_reports pada Neon.
-    if report_name in {"regression_eval", "regression_formula"}:
-        try:
-            from src.db import get_regression_report
-            report = get_regression_report(report_name)
-            if report is not None and not report.empty:
-                return report
-        except Exception as e:
-            # Tetap coba CSV lokal jika tabel/koneksi laporan Neon belum tersedia.
-            print(f"Laporan {report_name} dari Neon belum dapat dibaca: {type(e).__name__}: {e}")
-
-    # Fallback untuk laporan lama/laporan lain yang masih berbentuk CSV lokal.
+    """Laporan model dibaca dari tabel model_reports di database (sumber utama di hosting),
+    lalu dari folder lokal sebagai cadangan saat pengembangan."""
+    import io
+    try:
+        txt = load_reports().get(fname)
+        if txt:
+            return pd.read_csv(io.StringIO(txt))
+    except Exception:
+        pass
     try:
         from src.config import REPORT_DIR
         p = Path(REPORT_DIR) / fname
@@ -1026,6 +1026,14 @@ def persist_pipeline(raw_name, log, out=None):
     cdf = res["clustering"]["df"]
     out["cluster_rows"], out["cluster_dropped"] = sync_table(
         cdf[["kabupaten", "tahun", "klaster", "label_klaster"] + [c for c in FIT_KL if c in cdf]], "cluster_assignments")
+    log("Menyimpan laporan evaluasi model (regresi & klaster) ke database")
+    try:
+        from src.config import REPORT_DIR
+        from src.db import save_reports
+        save_reports(REPORT_DIR)
+        load_reports.clear()
+    except Exception as e:
+        out["report_note"] = f"Laporan model tidak tersimpan ke database: {type(e).__name__}: {e}"
     out["ok"] = True
     return out
 
