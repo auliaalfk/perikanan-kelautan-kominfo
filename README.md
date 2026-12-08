@@ -1,56 +1,82 @@
-# Project Analisis Data
 
-Template proyek untuk membaca, membersihkan, mengeksplorasi, mengelompokkan, dan membuat model regresi dari dataset Excel/CSV.
+# Perikanan Kelautan Kominfo
 
-## Struktur
-- `data/raw/`: letakkan file Excel asli di sini (misalnya 46 file `.xlsx`).
-- `data/processed/`: hasil cleaning dalam format CSV.
-- `src/`: fungsi inti yang dipakai skrip.
-- `scripts/`: skrip pipeline untuk cleaning, EDA, clustering, dan regresi.
-- `app/streamlit_app.py`: dashboard Streamlit sederhana.
-- `output/`: laporan, model, dan visualisasi.
+Proyek analisis data perikanan dan kelautan untuk membaca, mengintegrasikan, membersihkan, mengeksplorasi, mengelompokkan, serta membangun model regresi dari berbagai sumber data Excel dan CSV. Hasil pengolahan data disajikan melalui dashboard interaktif berbasis Streamlit.
+
+## Struktur Proyek
+
+- `data/raw/`: menyimpan file data mentah dari berbagai sumber.
+- `data/processed/`: menyimpan hasil integrasi dan pembersihan data.
+- `src/`: kumpulan fungsi utama untuk pengolahan dan analisis data.
+- `scripts/`: skrip untuk menjalankan pipeline pengolahan data.
+- `notebooks/`: notebook untuk eksplorasi dan pemodelan data.
+- `app/`: aplikasi dashboard Streamlit.
+- `output/`: menyimpan hasil analisis, model, laporan, dan visualisasi.
+- `requirements.txt`: daftar library Python yang dibutuhkan.
+
+## Teknologi yang Digunakan
+
+- Python
+- Pandas dan NumPy
+- Scikit-learn
+- Matplotlib dan Seaborn
+- Streamlit
+- PostgreSQL
+- SQLAlchemy
 
 ## Instalasi
-Disarankan memakai virtual environment.
+
+Pastikan Python sudah terpasang, kemudian buat virtual environment.
 
 ### Windows
-```powershell
-py -m venv .venv
+
+```bash
+python -m venv .venv
 .venv\Scripts\activate
 python -m pip install -r requirements.txt
 ```
 
 ### Linux/macOS
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-## Cara menjalankan
-1. Salin semua file Excel mentah ke `data/raw/`.
-2. Jalankan cleaning:
-   ```bash
-   python scripts/01_cleaning.py
-   ```
-3. Buat ringkasan EDA:
-   ```bash
-   python scripts/02_eda_features.py
-   ```
-4. Jalankan clustering interaktif:
-   ```bash
-   python scripts/03_clustering.py
-   ```
-5. Jalankan regresi interaktif:
-   ```bash
-   python scripts/04_regression.py
-   ```
-6. Jalankan dashboard:
-   ```bash
-   streamlit run app/streamlit_app.py
-   ```
+## Menjalankan Dashboard
+
+Setelah seluruh dependensi terpasang, jalankan perintah:
+
+```bash
+python -m streamlit run app/streamlit_app.py
+```
+
+Dashboard dapat diakses melalui alamat lokal yang ditampilkan di terminal, biasanya:
+
+```text
+http://localhost:8501
+```
+
+## Pengolahan dan Analisis Data
+
+Proyek ini mencakup beberapa tahapan utama:
+
+1. Integrasi data dari berbagai sumber.
+2. Pembersihan dan standardisasi data.
+3. Eksplorasi data dan pemeriksaan kualitas data.
+4. Analisis pengelompokan wilayah menggunakan clustering.
+5. Analisis regresi untuk melihat pola hubungan antarvariabel dan menyusun proyeksi.
+6. Penyajian hasil analisis melalui dashboard interaktif.
+
+## Konfigurasi
+
+Sesuaikan konfigurasi database dan sumber data melalui file konfigurasi yang tersedia di dalam folder `src/`.
+
+Pastikan informasi sensitif seperti password database, API key, dan kredensial lainnya tidak diunggah ke repository publik.
 
 ## Catatan
-- Folder `data/raw/` dibuat kosong karena file Excel asli belum disertakan dalam template ZIP ini. Salin 46 file asli ke folder tersebut setelah ekstraksi.
-- Periksa nama dan tipe kolom terlebih dahulu sebelum memilih fitur/target untuk clustering atau regresi.
-- Hasil analisis perlu divalidasi sebelum digunakan untuk kesimpulan.
+
+- Data mentah tidak selalu disertakan dalam repository karena ukuran file dan ketentuan sumber data.
+- Pastikan struktur folder dan konfigurasi sudah sesuai sebelum menjalankan pipeline.
+- Hasil analisis perlu diperiksa dan divalidasi sebelum digunakan sebagai dasar pengambilan keputusan.
