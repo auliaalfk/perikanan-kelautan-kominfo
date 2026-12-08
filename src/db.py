@@ -1,14 +1,23 @@
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import URL, create_engine, text
 from .config import DB_CONFIG
 
 
 def get_engine():
-    url = (
-        f"postgresql+psycopg2://{DB_CONFIG['user']}:{DB_CONFIG['password']}"
-        f"@{DB_CONFIG['host']}:{DB_CONFIG['port']}/{DB_CONFIG['dbname']}"
+    url = URL.create(
+        "postgresql+psycopg2",
+        username=DB_CONFIG["user"],
+        password=DB_CONFIG["password"],
+        host=DB_CONFIG["host"],
+        port=DB_CONFIG["port"],
+        database=DB_CONFIG["dbname"],
     )
-    return create_engine(url)
+    is_local = DB_CONFIG["host"] in {"localhost", "127.0.0.1", "::1"}
+    sslmode = DB_CONFIG.get("sslmode") or (None if is_local else "require")
+    return create_engine(
+        url,
+        connect_args={"sslmode": sslmode} if sslmode else {},
+    )
 
 
 def init_schema():
@@ -51,7 +60,8 @@ def init_schema():
                 is_suspect_scale BOOLEAN DEFAULT FALSE,
                 is_missing_year BOOLEAN DEFAULT FALSE,
                 is_stale BOOLEAN DEFAULT FALSE,
-                updated_at TIMESTAMP DEFAULT NOW()
+                updated_at TIMESTAMP DEFAULT NOW(),
+                UNIQUE (kabupaten_id, tahun, jenis_budidaya, metrik, kegiatan, komoditas)
             );
         """))
 
@@ -138,46 +148,52 @@ def upsert_raw(df: pd.DataFrame, batch_name: str = 'manual_upload'):
 
 
 def upsert_fact(df: pd.DataFrame) -> int:
-    """Simpan data terintegrasi ke fact_budidaya dengan MENGGANTI seluruh isi tabel dalam satu transaksi.
-
-    Kenapa bukan upsert baris-per-baris: satu kombinasi (kabupaten, tahun, metrik, kegiatan, komoditas) bisa punya
-    beberapa baris sah (mis. beberapa jenis udang yang dinormalkan ke 'UDANG'). Kunci unik membuat baris-baris itu
-    saling menimpa, dan nilai kosong (NaN/NULL) tidak dikenali sebagai sama sehingga tiap unggahan menambah salinan baru.
-    Data yang dikirim ke sini selalu hasil integrasi LENGKAP seluruh file mentah, jadi mengganti isi tabel aman dan
-    tidak pernah menggandakan data. Bila gagal di tengah jalan, transaksi dibatalkan dan data lama tetap utuh.
-    """
     engine = get_engine()
     upsert_kabupaten(df)
     kab_map = get_kabupaten_map()
-    d = df.merge(kab_map, left_on='kabupaten', right_on='nama_kabupaten', how='left')
-    d = d.dropna(subset=['kabupaten_id', 'tahun', 'metrik'])
-    d['kabupaten_id'] = d['kabupaten_id'].astype(int)
-    d['tahun'] = d['tahun'].astype(int)
-    for c in ('is_suspect_scale', 'is_missing_year', 'is_stale'):
-        d[c] = d[c].fillna(False).astype(bool) if c in d else False
-    cols = ['kabupaten_id', 'tahun', 'jenis_budidaya', 'metrik', 'nilai', 'satuan',
-            'sumber', 'kegiatan', 'komoditas', 'is_suspect_scale', 'is_missing_year', 'is_stale']
-    for c in cols:
-        if c not in d:
-            d[c] = None
-    d = d[cols].copy()
-    d['updated_at'] = pd.Timestamp.now()
+    df = df.merge(kab_map, left_on='kabupaten', right_on='nama_kabupaten', how='left')
 
+    n_insert, n_update = 0, 0
     with engine.begin() as conn:
-        if engine.dialect.name == 'postgresql':
-            # lepas kunci unik lama (bila masih ada) agar baris sah tidak ditolak/ditimpa
-            conn.execute(text("""
-                DO $$ DECLARE r record; BEGIN
-                  FOR r IN SELECT conname FROM pg_constraint
-                           WHERE conrelid = 'fact_budidaya'::regclass AND contype = 'u' LOOP
-                    EXECUTE format('ALTER TABLE fact_budidaya DROP CONSTRAINT %I', r.conname);
-                  END LOOP;
-                END $$;
-            """))
-        conn.execute(text("DELETE FROM fact_budidaya"))
-        d.to_sql('fact_budidaya', conn, if_exists='append', index=False, chunksize=2000)
-    print(f'✓ fact_budidaya: diganti dengan {len(d)} baris (tanpa duplikasi).')
-    return len(d)
+        for _, row in df.iterrows():
+            if pd.isna(row['kabupaten_id']):
+                continue
+            res = conn.execute(text("""
+                INSERT INTO fact_budidaya
+                    (kabupaten_id, tahun, jenis_budidaya, metrik, nilai, satuan,
+                     sumber, kegiatan, komoditas, is_suspect_scale, is_missing_year, is_stale)
+                VALUES
+                    (:kab_id, :tahun, :jenis, :metrik, :nilai, :satuan,
+                     :sumber, :kegiatan, :komoditas, :suspect, :missing, :stale)
+                ON CONFLICT (kabupaten_id, tahun, jenis_budidaya, metrik, kegiatan, komoditas)
+                DO UPDATE SET
+                    nilai = EXCLUDED.nilai, satuan = EXCLUDED.satuan,
+                    sumber = EXCLUDED.sumber,
+                    is_suspect_scale = EXCLUDED.is_suspect_scale,
+                    is_missing_year = EXCLUDED.is_missing_year,
+                    is_stale = EXCLUDED.is_stale,
+                    updated_at = NOW()
+                RETURNING (xmax = 0) AS inserted;
+            """), {
+                'kab_id': int(row['kabupaten_id']),
+                'tahun': int(row['tahun']),
+                'jenis': row.get('jenis_budidaya'),
+                'metrik': row['metrik'],
+                'nilai': None if pd.isna(row['nilai']) else float(row['nilai']),
+                'satuan': row.get('satuan'),
+                'sumber': row.get('sumber'),
+                'kegiatan': row.get('kegiatan'),
+                'komoditas': row.get('komoditas'),
+                'suspect': bool(row.get('is_suspect_scale', False)),
+                'missing': bool(row.get('is_missing_year', False)),
+                'stale': bool(row.get('is_stale', False)),
+            })
+            if res.fetchone()[0]:
+                n_insert += 1
+            else:
+                n_update += 1
+    print(f'✓ fact_budidaya: {n_insert} inserted, {n_update} updated.')
+    return n_insert + n_update
 
 
 def upsert_features(df: pd.DataFrame) -> int:
