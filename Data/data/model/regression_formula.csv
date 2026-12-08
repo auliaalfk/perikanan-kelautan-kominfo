@@ -1,0 +1,4 @@
+dataset,model,use_log,x_col,y_col,intercept,coef,n_obs,cv_r2_mean,rmse_test
+Nilai vs Volume (Log-Winsorized),Ridge,True,x_volume_ton,y_nilai_rp_juta,4.040151005637627,0.7902339079364676,2286,0.4951934244624011,1.8629250765624215
+Produksi vs RTP (Log-Winsorized),Lasso,True,x_rtp,y_produksi_ton,1.9746637050070097,0.8377627786332812,239,0.3144591364497954,2.2740624270037224
+Nilai vs Volume (Raw-Simple),LinearRegression,False,x_volume_ton,y_nilai_rp_juta,20325.24026348332,16.64902176909106,2286,0.17805242614778827,87760.0328046508
