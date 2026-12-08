@@ -1,3 +1,4 @@
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,10 +77,27 @@ CONFIG = {
     "suspect_scale_rtp": 50_000,
 }
 
+# Konfigurasi database lokal (default)
 DB_CONFIG = {
-    'host': 'localhost',
-    'port': 5432,
-    'dbname': 'perikanan_jatim',
-    'user': 'postgres',
-    'password': 'auliahaha',
+    "host": "localhost",
+    "port": 5432,
+    "dbname": "perikanan_jatim",
+    "user": "postgres",
+    "password": "aulia",
 }
+
+# Gunakan Streamlit Secrets jika dijalankan di Streamlit Cloud
+try:
+    import streamlit as st
+
+    if "db" in st.secrets:
+        DB_CONFIG = {
+            "host": st.secrets["db"]["host"],
+            "port": int(st.secrets["db"]["port"]),
+            "dbname": st.secrets["db"]["dbname"],
+            "user": st.secrets["db"]["user"],
+            "password": st.secrets["db"]["password"],
+        }
+
+except Exception:
+    pass
