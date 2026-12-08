@@ -1,17 +1,20 @@
 
+import json
 import pandas as pd
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from .config import DB_CONFIG
 
 
+# ============================================================
+# KONEKSI DATABASE
+# ============================================================
+
 def get_engine():
     """Membuat koneksi PostgreSQL lokal atau Neon."""
 
     host = DB_CONFIG["host"]
 
-    # Membuat URL koneksi dengan aman, termasuk jika password
-    # mengandung karakter khusus seperti @, #, atau !
     connection_url = URL.create(
         drivername="postgresql+psycopg2",
         username=DB_CONFIG["user"],
@@ -21,9 +24,9 @@ def get_engine():
         database=DB_CONFIG["dbname"],
     )
 
-    # Neon membutuhkan SSL, PostgreSQL lokal tidak diwajibkan SSL.
     connect_args = {}
 
+    # Neon membutuhkan SSL.
     if host not in ("localhost", "127.0.0.1", "::1"):
         connect_args["sslmode"] = "require"
 
@@ -31,14 +34,18 @@ def get_engine():
         connection_url,
         connect_args=connect_args,
         pool_pre_ping=True,
-        pool_recycle=300,
     )
 
+
+# ============================================================
+# INISIALISASI SCHEMA
+# ============================================================
 
 def init_schema():
     engine = get_engine()
 
     with engine.begin() as conn:
+
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS dim_kabupaten (
                 kabupaten_id SERIAL PRIMARY KEY,
@@ -131,11 +138,26 @@ def init_schema():
             );
         """))
 
+        # Tabel baru untuk menyimpan laporan regresi.
+        # Data evaluasi dan rumus disimpan sebagai JSONB.
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS regression_reports (
+                report_name VARCHAR(100) PRIMARY KEY,
+                report_data JSONB NOT NULL,
+                updated_at TIMESTAMP DEFAULT NOW()
+            );
+        """))
+
     print("✓ Schema initialized.")
 
 
+# ============================================================
+# KABUPATEN
+# ============================================================
+
 def upsert_kabupaten(df: pd.DataFrame):
     engine = get_engine()
+
     uniq = df["kabupaten"].dropna().unique()
 
     with engine.begin() as conn:
@@ -154,13 +176,14 @@ def get_kabupaten_map() -> pd.DataFrame:
 
     with engine.connect() as conn:
         return pd.read_sql(
-            text("""
-                SELECT kabupaten_id, nama_kabupaten
-                FROM dim_kabupaten
-            """),
+            "SELECT kabupaten_id, nama_kabupaten FROM dim_kabupaten",
             conn
         )
 
+
+# ============================================================
+# RAW DATA
+# ============================================================
 
 def upsert_raw(
     df: pd.DataFrame,
@@ -179,7 +202,7 @@ def upsert_raw(
         "metrik",
         "nilai",
         "satuan",
-        "sumber",
+        "sumber"
     ]
 
     df = df[[c for c in cols if c in df.columns]]
@@ -197,14 +220,17 @@ def upsert_raw(
     )
 
 
+# ============================================================
+# FACT DATA
+# ============================================================
+
 def upsert_fact(df: pd.DataFrame) -> int:
     """
-    Simpan data terintegrasi ke fact_budidaya dengan MENGGANTI
-    seluruh isi tabel dalam satu transaksi.
+    Mengganti seluruh isi fact_budidaya dalam satu transaksi.
 
-    Data yang dikirim ke sini merupakan hasil integrasi lengkap
-    seluruh file mentah. Jika proses gagal, transaksi dibatalkan
-    sehingga data lama tetap utuh.
+    Data yang dikirim merupakan hasil integrasi lengkap.
+    Jika proses gagal, transaksi dibatalkan sehingga data lama
+    tetap utuh.
     """
 
     engine = get_engine()
@@ -233,8 +259,7 @@ def upsert_fact(df: pd.DataFrame) -> int:
     ):
         d[c] = (
             d[c].fillna(False).astype(bool)
-            if c in d
-            else False
+            if c in d else False
         )
 
     cols = [
@@ -249,7 +274,7 @@ def upsert_fact(df: pd.DataFrame) -> int:
         "komoditas",
         "is_suspect_scale",
         "is_missing_year",
-        "is_stale",
+        "is_stale"
     ]
 
     for c in cols:
@@ -262,8 +287,6 @@ def upsert_fact(df: pd.DataFrame) -> int:
     with engine.begin() as conn:
 
         if engine.dialect.name == "postgresql":
-            # Lepas kunci unik lama jika masih ada.
-            # Tujuannya agar baris data yang sah tidak tertolak.
             conn.execute(text("""
                 DO $$
                 DECLARE r record;
@@ -272,7 +295,7 @@ def upsert_fact(df: pd.DataFrame) -> int:
                         SELECT conname
                         FROM pg_constraint
                         WHERE conrelid = 'fact_budidaya'::regclass
-                        AND contype = 'u'
+                          AND contype = 'u'
                     LOOP
                         EXECUTE format(
                             'ALTER TABLE fact_budidaya DROP CONSTRAINT %I',
@@ -282,9 +305,7 @@ def upsert_fact(df: pd.DataFrame) -> int:
                 END $$;
             """))
 
-        conn.execute(
-            text("DELETE FROM fact_budidaya")
-        )
+        conn.execute(text("DELETE FROM fact_budidaya"))
 
         d.to_sql(
             "fact_budidaya",
@@ -295,12 +316,16 @@ def upsert_fact(df: pd.DataFrame) -> int:
         )
 
     print(
-        f"✓ fact_budidaya: diganti dengan {len(d)} "
-        "baris (tanpa duplikasi)."
+        f"✓ fact_budidaya: diganti dengan {len(d)} baris "
+        "(tanpa duplikasi)."
     )
 
     return len(d)
 
+
+# ============================================================
+# FEATURES MODEL
+# ============================================================
 
 def upsert_features(df: pd.DataFrame) -> int:
     engine = get_engine()
@@ -318,6 +343,7 @@ def upsert_features(df: pd.DataFrame) -> int:
     n_insert, n_update = 0, 0
 
     with engine.begin() as conn:
+
         for _, row in df.iterrows():
 
             if pd.isna(row["kabupaten_id"]):
@@ -408,6 +434,10 @@ def upsert_features(df: pd.DataFrame) -> int:
     return n_insert + n_update
 
 
+# ============================================================
+# CLUSTER
+# ============================================================
+
 def upsert_cluster(df: pd.DataFrame) -> int:
     engine = get_engine()
 
@@ -424,6 +454,7 @@ def upsert_cluster(df: pd.DataFrame) -> int:
     n_insert, n_update = 0, 0
 
     with engine.begin() as conn:
+
         for _, row in df.iterrows():
 
             if pd.isna(row["kabupaten_id"]):
@@ -490,6 +521,10 @@ def upsert_cluster(df: pd.DataFrame) -> int:
     return n_insert + n_update
 
 
+# ============================================================
+# MODEL VERSIONS
+# ============================================================
+
 def save_model_version(
     data_hash: str,
     model_name: str,
@@ -515,6 +550,108 @@ def save_model_version(
         f"✓ model_versions: {model_name} "
         f"(R²={cv_r2:.4f}) dicatat."
     )
+
+
+# ============================================================
+# REGRESSION REPORTS - BARU
+# ============================================================
+
+def _json_default(value):
+    """Mengubah tipe data NumPy/Pandas agar bisa disimpan sebagai JSON."""
+
+    if hasattr(value, "item"):
+        return value.item()
+
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+
+    return str(value)
+
+
+def save_regression_report(
+    df: pd.DataFrame,
+    report_name: str
+):
+    """
+    Menyimpan laporan regresi ke Neon.
+
+    Contoh report_name:
+    - regression_eval
+    - regression_formula
+    """
+
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError(
+            "Data laporan regresi harus berupa pandas DataFrame."
+        )
+
+    engine = get_engine()
+
+    # Mengubah NaN menjadi None agar valid untuk JSON.
+    safe_df = df.astype(object).where(pd.notna(df), None)
+
+    records = safe_df.to_dict(orient="records")
+
+    payload = json.dumps(
+        records,
+        default=_json_default,
+        allow_nan=False
+    )
+
+    with engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO regression_reports
+                (report_name, report_data, updated_at)
+            VALUES
+                (:name, CAST(:report_data AS JSONB), NOW())
+            ON CONFLICT (report_name)
+            DO UPDATE SET
+                report_data = EXCLUDED.report_data,
+                updated_at = NOW();
+        """), {
+            "name": report_name,
+            "report_data": payload
+        })
+
+    print(
+        f"✓ regression_reports: {report_name} "
+        f"({len(records)} baris) tersimpan."
+    )
+
+
+def get_regression_report(
+    report_name: str
+) -> pd.DataFrame | None:
+    """
+    Mengambil laporan regresi dari Neon.
+
+    Mengembalikan DataFrame jika laporan ditemukan,
+    atau None jika belum tersedia.
+    """
+
+    engine = get_engine()
+
+    with engine.connect() as conn:
+        result = conn.execute(text("""
+            SELECT report_data
+            FROM regression_reports
+            WHERE report_name = :name;
+        """), {
+            "name": report_name
+        }).fetchone()
+
+    if result is None:
+        return None
+
+    data = result[0]
+
+    if isinstance(data, str):
+        data = json.loads(data)
+
+    if data is None:
+        return None
+
+    return pd.DataFrame(data)
 
 
 # ============================================================
